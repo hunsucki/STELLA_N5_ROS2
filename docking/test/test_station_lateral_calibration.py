@@ -29,12 +29,17 @@ def test_station_calibration_moves_front_goal_left_before_half_turn(
     assert perceived_station[1] == pytest.approx(actual_center_y-perceived_right_bias)
     assert approach.run(),motion.node.get_logger().error.call_args
     expected_y = perceived_station[1]-offset
-    assert offset < 0 and expected_y > perceived_station[1]
+    # 2026-11-21: 0 aims at the perceived centreline; the remaining real
+    # offset is measured and removed by post-spin recentering instead.
+    assert offset <= 0 and expected_y >= perceived_station[1]
     assert abs(state.y-expected_y) <= profile['tag_refinement_lateral_tolerance']
     assert abs(state.yaw) <= profile['tag_refinement_yaw_tolerance']
     # A half turn about the front axle moves base; check that it cannot turn
     # the intended +3cm correction into an opposite +3cm systematic error.
     post_turn_y = state.y+2*.10*math.sin(state.yaw)
-    assert abs(post_turn_y-actual_center_y) < .035
+    assert abs(post_turn_y-(actual_center_y-perceived_right_bias-offset)) < .015
+    # Without recentering, at most the bias plus the turn geometry remains;
+    # it stays within the recentering limit, never beyond it.
+    assert abs(post_turn_y-actual_center_y) < profile['post_spin_recenter_max_offset']
     assert state.linear == state.angular == 0
     assert all(0 <= v <= .08 and abs(w) <= .15 for _,_,_,v,w in state.sent)

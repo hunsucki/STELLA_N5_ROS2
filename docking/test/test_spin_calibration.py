@@ -27,5 +27,11 @@ def test_configured_spin_target_handles_wrap_and_stops(
     assert abs(state.yaw-start-requested) <= math.radians(1)
     nonzero = [w for _, _, _, _, w in state.sent if w]
     assert nonzero and nonzero[0]*direction > 0
-    assert all(v == 0 and abs(w) <= .15 for _, _, _, v, w in state.sent)
+    limit = motion.node.parameters['spin_angular_speed']
+    assert limit == pytest.approx(.30)
+    assert all(v == 0 and abs(w) <= limit for _, _, _, v, w in state.sent)
+    # Smooth start: the first commands ramp up instead of stepping to cruise.
+    accel = motion.node.parameters['spin_max_angular_accel']
+    speeds = [abs(w) for _, _, _, _, w in state.sent]
+    assert all(b-a <= accel*.2+1e-9 for a, b in zip(speeds, speeds[1:]))
     assert state.linear == state.angular == state.actual_angular == 0

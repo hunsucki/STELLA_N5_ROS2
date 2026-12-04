@@ -175,6 +175,104 @@ def test_service_flow_is_synchronous_and_idempotent(tmp_path):
         destroy_node(node)
 
 
+@pytest.mark.parametrize('failed_side', ['left', 'right'])
+def test_first_side_failure_skips_reconnect_until_new_run(
+    tmp_path, failed_side,
+):
+    """Save the healthy side repeatedly and retry both only in a new run."""
+    from inspection_interfaces.srv import CapturePair, FinishCaptureRun
+    from inspection_interfaces.srv import StartCaptureRun
+    from unittest.mock import Mock
+
+    node = make_node(tmp_path)
+    healthy_side = 'right' if failed_side == 'left' else 'left'
+
+    def capture_camera(url, path):
+        if url == node._camera_urls[failed_side]:
+            raise RuntimeError('RTSP unavailable')
+        path.write_bytes(b'healthy jpeg')
+        return path, CAPTURED_AT
+
+    node._capture_camera = Mock(side_effect=capture_camera)
+    try:
+        start_request = make_start_request()
+        start = node._start_run_service_callback(
+            start_request, StartCaptureRun.Response(),
+        )
+        request = make_capture_request(start.run_id)
+        first = node._capture_pair_service_callback(
+            request, CapturePair.Response(),
+        )
+        retry = node._capture_pair_service_callback(
+            request, CapturePair.Response(),
+        )
+        assert retry.capture_id == first.capture_id
+        node._start_run_service_callback(
+            start_request, StartCaptureRun.Response(),
+        )
+        second = node._capture_pair_service_callback(
+            make_capture_request(start.run_id, 'capture-000002'),
+            CapturePair.Response(),
+        )
+        assert getattr(first, f'{healthy_side}_file')
+        assert getattr(second, f'{healthy_side}_file')
+        assert getattr(first, f'{failed_side}_error') == 'RTSP unavailable'
+        assert getattr(second, f'{failed_side}_error') == (
+            'skipped for this run after first failure: RTSP unavailable'
+        )
+        assert not second.success
+        urls = [call.args[0] for call in node._capture_camera.call_args_list]
+        assert urls.count(node._camera_urls[failed_side]) == 1
+        assert urls.count(node._camera_urls[healthy_side]) == 2
+
+        finish = FinishCaptureRun.Request()
+        finish.run_id = start.run_id
+        finish.mission_id = start_request.mission_id
+        assert node._finish_run_service_callback(
+            finish, FinishCaptureRun.Response(),
+        ).success
+        assert node._paths.failed_cameras == {}
+
+        new_start = make_start_request(mission_id='mission-next')
+        new_run = node._start_run_service_callback(
+            new_start, StartCaptureRun.Response(),
+        )
+        new_capture = make_capture_request(new_run.run_id)
+        new_capture.mission_id = new_start.mission_id
+        node._capture_pair_service_callback(
+            new_capture, CapturePair.Response(),
+        )
+        urls = [call.args[0] for call in node._capture_camera.call_args_list]
+        assert urls.count(node._camera_urls[failed_side]) == 2
+        assert urls.count(node._camera_urls[healthy_side]) == 3
+    finally:
+        destroy_node(node)
+
+
+def test_both_failed_sides_are_not_reopened(tmp_path):
+    """Skip all RTSP calls after both sides have failed in this run."""
+    from inspection_interfaces.srv import CapturePair, StartCaptureRun
+    from unittest.mock import Mock
+
+    node = make_node(tmp_path)
+    node._capture_camera = Mock(side_effect=RuntimeError('offline'))
+    try:
+        start = node._start_run_service_callback(
+            make_start_request(), StartCaptureRun.Response(),
+        )
+        for index in range(2):
+            response = node._capture_pair_service_callback(
+                make_capture_request(start.run_id, f'capture-{index}'),
+                CapturePair.Response(),
+            )
+            assert not response.success
+            assert not response.left_file and not response.right_file
+            assert response.left_error and response.right_error
+        assert node._capture_camera.call_count == 2
+    finally:
+        destroy_node(node)
+
+
 def test_abort_is_idempotent_and_does_not_create_ready(tmp_path):
     """Abort records its reason and remains safe to retry."""
     from inspection_interfaces.srv import AbortCaptureRun, StartCaptureRun

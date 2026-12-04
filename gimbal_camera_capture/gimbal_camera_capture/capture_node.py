@@ -617,6 +617,13 @@ class GimbalCameraCaptureNode(Node):
         files: Dict[str, str] = {}
         errors: Dict[str, str] = {}
         acquired_at = []
+        # Use durable run history so idempotent StartCaptureRun calls or a
+        # capture-node restart cannot retry a side that already failed.
+        for camera_name, reason in self._paths.failed_cameras.items():
+            if camera_name in self._camera_urls:
+                errors[camera_name] = (
+                    f'skipped for this run after first failure: {reason}'
+                )
         with ThreadPoolExecutor(max_workers=2) as executor:
             futures = {
                 camera_name: executor.submit(
@@ -625,6 +632,7 @@ class GimbalCameraCaptureNode(Node):
                     output_paths[camera_name],
                 )
                 for camera_name, camera_url in self._camera_urls.items()
+                if camera_name not in errors
             }
             for camera_name, future in futures.items():
                 try:
@@ -633,6 +641,10 @@ class GimbalCameraCaptureNode(Node):
                     acquired_at.append(timestamp)
                 except Exception as error:  # noqa: B902
                     errors[camera_name] = str(error)
+                    self.get_logger().warning(
+                        f'Disabling {camera_name} camera for this run '
+                        f'after capture failure: {error}'
+                    )
         captured_at = max(
             acquired_at,
             default=datetime.now().astimezone(),

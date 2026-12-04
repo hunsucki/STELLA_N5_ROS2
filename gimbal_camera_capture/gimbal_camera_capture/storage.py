@@ -52,6 +52,20 @@ class DatedCapturePaths:
                 return ''
             return str(self._metadata.get('mission_id', ''))
 
+    @property
+    def failed_cameras(self) -> Dict[str, str]:
+        """Return first camera failures from the active run's saved history."""
+        with self._lock:
+            failures = {}
+            if self._metadata is not None:
+                for capture in self._metadata.get('captures', []):
+                    for camera, error in capture.get('errors', {}).items():
+                        if camera in ('left', 'right'):
+                            failures.setdefault(
+                                camera, str(error) or 'capture failed'
+                            )
+            return failures
+
     def start_run(
         self,
         timestamp: datetime,

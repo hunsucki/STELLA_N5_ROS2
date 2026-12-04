@@ -5,6 +5,7 @@ import time
 from typing import Callable
 
 import rclpy
+from rclpy.duration import Duration
 from rclpy.node import Node
 from sensor_msgs.msg import BatteryState
 from std_msgs.msg import Bool
@@ -16,6 +17,7 @@ class ChargingVerifier:
         node.declare_parameter('charger_available_topic', '/sk120/available')
         node.declare_parameter('charger_command_topic', '/sk120/cmd_output')
         node.declare_parameter('battery_state_topic', '/battery_state')
+        node.declare_parameter('charging_require_confirmation', False)
         node.declare_parameter('charger_wait_timeout_sec', 18.0)
         node.declare_parameter('charging_stable_sec', 3.0)
         node.declare_parameter('charging_min_current', 0.05)
@@ -33,6 +35,7 @@ class ChargingVerifier:
         self.charging_since: float | None = None
         self.command_sent = False
         self.confirmed = False
+        self.command_handed_off = False
 
         self.command_pub = node.create_publisher(
             Bool, node.get_parameter('charger_command_topic').value, 10)
@@ -66,6 +69,9 @@ class ChargingVerifier:
         return False
 
     def verify(self) -> bool:
+        if not bool(self.node.get_parameter('charging_require_confirmation').value):
+            return self._request_start()
+
         timeout = float(self.node.get_parameter('charger_wait_timeout_sec').value)
         command_rate = float(
             self.node.get_parameter('charging_command_rate_hz').value)
@@ -113,8 +119,44 @@ class ChargingVerifier:
 
         return False
 
+    def _request_start(self) -> bool:
+        """Hand off one ON command without claiming physical charging."""
+        timeout = float(self.node.get_parameter('charger_wait_timeout_sec').value)
+        deadline = time.monotonic() + timeout
+        self.node.get_logger().info(
+            'Requesting charger start; battery current confirmation is disabled')
+
+        while rclpy.ok() and not self.should_stop():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                self.node.get_logger().error(
+                    'Charger start command could not be handed off before timeout')
+                return False
+            if not self.command_sent:
+                if self.command_pub.get_subscription_count() == 0:
+                    rclpy.spin_once(self.node, timeout_sec=min(0.1, remaining))
+                    continue
+                self.command_pub.publish(Bool(data=True))
+                self.command_sent = True
+
+            # The publisher is RELIABLE. Drain its command before destroying it;
+            # a DDS acknowledgement does not confirm the charger hardware state.
+            acked = self.command_pub.wait_for_all_acked(
+                Duration(seconds=min(0.1, remaining)))
+            if self.should_stop() or not rclpy.ok():
+                return False
+            if acked:
+                self.command_handed_off = True
+                self.node.get_logger().info(
+                    'Charger start command handed off; physical charging was not verified')
+                return True
+            rclpy.spin_once(self.node, timeout_sec=0.0)
+
+        return False
+
     def cancel_unconfirmed_charging(self) -> None:
-        if not self.command_sent or self.confirmed or not rclpy.ok():
+        if (not self.command_sent or self.confirmed or self.command_handed_off
+                or not rclpy.ok()):
             return
         for _ in range(5):
             self.command_pub.publish(Bool(data=False))

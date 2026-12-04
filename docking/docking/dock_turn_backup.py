@@ -12,6 +12,7 @@ from ament_index_python.packages import get_package_share_directory
 from docking.charging import ChargingVerifier
 from docking.centerline_approach import TagCenterlineApproach
 from docking.docking_lidar import DockingLidar
+from docking.final_alignment import FinalDockAlignment
 from docking.lidar_alignment import LidarPlaneAligner
 from docking.lidar_geometry import header_stamp_is_acceptable, UniqueScanStability
 from docking.lifecycle import DockingLifecycleManager
@@ -70,6 +71,8 @@ class DockTurnBackup(Node):
             self.lidar_aligner.estimate_guide_center)
         self.charging = ChargingVerifier(self, self.should_stop)
         self.tag_centering = AprilTagCentering(self)
+        # The front scanner guards the bounded post-spin recentering drive.
+        self.motion.set_front_clearance_lidar(self.tag_centering.lidar)
         self.last_dock_pose: PoseStamped | None = None
         self.last_dock_pose_received_at = 0.0
         self.dock_pose_history = deque(maxlen=5)
@@ -129,8 +132,16 @@ class DockTurnBackup(Node):
         if not self.motion.spin_180():
             return self._failure_code(DockingExitCode.DOCKING_FAILED)
 
+        if not self.motion.recenter_after_spin():
+            return self._failure_code(DockingExitCode.DOCKING_FAILED)
+
         if not self.motion.backup():
             return self._failure_code(DockingExitCode.DOCKING_FAILED)
+
+        if bool(self.get_parameter('use_final_lidar_alignment').value):
+            FinalDockAlignment(self, self.motion, self.lidar, self.lidar_aligner).run()
+            if self.should_stop():
+                return self._failure_code(DockingExitCode.DOCKING_FAILED)
 
         if development_mode:
             self.get_logger().warn(
@@ -192,7 +203,7 @@ class DockTurnBackup(Node):
 
     def _declare_safety_parameters(self) -> None:
         self.declare_parameter('total_timeout_sec', 180.0)
-        self.declare_parameter('development_test_mode', True)
+        self.declare_parameter('development_test_mode', False)
 
     def _declare_tf_parameters(self) -> None:
         self.declare_parameter('fixed_frame', 'odom')

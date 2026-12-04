@@ -33,10 +33,12 @@ class MotionlessNode(module.DockTurnBackup):
         self._approach_tag_centerline = lambda: sys.argv[2] == 'True'
         self.motion = SimpleNamespace(
             wait_for_odom=lambda: True, advance_before_spin=lambda: True,
-            spin_180=lambda: True, backup=lambda: sys.argv[1] == 'True',
+            spin_180=lambda: True, recenter_after_spin=lambda: True,
+            backup=lambda: sys.argv[1] == 'True',
             stop_robot=lambda: None)
         if sys.argv[2] != 'True':
             self.motion.spin_180 = Mock(side_effect=AssertionError('uncentered robot must not turn'))
+            self.motion.recenter_after_spin = Mock(side_effect=AssertionError('uncentered robot must not recenter'))
             self.motion.backup = Mock(side_effect=AssertionError('uncentered robot must not reverse'))
         self.stack.stop_robot = lambda: None
         self.stack.start = lambda: True

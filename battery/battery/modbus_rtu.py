@@ -51,9 +51,18 @@ class ModbusRTU:
 
     """
 
+    # Class-level defaults so instances built without __init__ (tests) still work.
+    _inter_frame_delay = 0.02
+    _retries = 2
+    _last_io = 0.0
+
     def __init__(self, port: str, baudrate: int = 9600,
-                 slave_id: int = 1, timeout: float = 0.25):
+                 slave_id: int = 1, timeout: float = 0.25,
+                 inter_frame_delay: float = 0.02, retries: int = 2):
         self.slave_id = slave_id
+        self._inter_frame_delay = inter_frame_delay
+        self._retries = retries
+        self._last_io = 0.0
         self._ser = serial.Serial(
             port=port,
             baudrate=baudrate,
@@ -66,6 +75,34 @@ class ModbusRTU:
         )
         # Let the line settle
         time.sleep(0.1)
+
+    def _transact(self, frame: bytes, expected: int, validate):
+        """
+        Send *frame*, read *expected* bytes and return validate(response).
+
+        Enforces a quiet gap between transactions (cheap Modbus modules such as
+        the XY-SK120 drop requests sent right after their previous reply) and
+        retries a failed exchange.  Only idempotent requests (FC03 reads, FC06
+        writes of the same value) go through here, so a retry is safe.
+        """
+        for attempt in range(self._retries + 1):
+            wait = self._inter_frame_delay - (time.monotonic() - self._last_io)
+            if attempt:
+                wait = max(wait, self._inter_frame_delay)
+            if wait > 0:
+                time.sleep(wait)
+            try:
+                # Drop late bytes of an earlier timed-out reply.
+                self._ser.reset_input_buffer()
+                self._ser.write(frame)
+                self._ser.flush()
+                response = self._ser.read(expected)
+            finally:
+                self._last_io = time.monotonic()
+            result = validate(response)
+            if result is not None:
+                return result
+        return None
 
     def close(self):
         if self._ser and self._ser.is_open:
@@ -95,27 +132,21 @@ class ModbusRTU:
         """
         payload = struct.pack('>HH', start_address, count)
         frame = _build_frame(self.slave_id, 0x03, payload)
-        self._ser.reset_input_buffer()
-        self._ser.write(frame)
-
         # Expected response: addr(1) + FC(1) + byte_count(1) + data(count*2) + CRC(2)
         expected = 3 + count * 2 + 2
-        response = self._ser.read(expected)
 
-        if len(response) != expected:
-            return None
-        if not _check_crc(response):
-            return None
-        if (response[0] != self.slave_id or response[1] != 0x03
-                or response[2] != count * 2):
-            return None
+        def validate(response):
+            if len(response) != expected:
+                return None
+            if not _check_crc(response):
+                return None
+            if (response[0] != self.slave_id or response[1] != 0x03
+                    or response[2] != count * 2):
+                return None
+            return [(response[3 + i * 2] << 8) | response[4 + i * 2]
+                    for i in range(count)]
 
-        values = []
-        for i in range(count):
-            hi = response[3 + i * 2]
-            lo = response[4 + i * 2]
-            values.append((hi << 8) | lo)
-        return values
+        return self._transact(frame, expected, validate)
 
     # ------------------------------------------------------------------
     # FC06: Write Single Register
@@ -124,13 +155,11 @@ class ModbusRTU:
         """Write a single holding register. Returns True on success."""
         payload = struct.pack('>HH', address, value)
         frame = _build_frame(self.slave_id, 0x06, payload)
-        self._ser.reset_input_buffer()
-        self._ser.write(frame)
 
         # Response is an echo of the request (8 bytes)
-        response = self._ser.read(8)
-        if len(response) != 8:
-            return False
-        if not _check_crc(response):
-            return False
-        return response == frame
+        def validate(response):
+            if len(response) != 8 or not _check_crc(response):
+                return None
+            return True if response == frame else None
+
+        return bool(self._transact(frame, 8, validate))

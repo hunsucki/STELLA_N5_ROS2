@@ -5,11 +5,13 @@ from docking.control import (
     BackupStationaryYawController, spin_for, straight_entry_heading_budget,
     remaining_straight_heading_budget,
     straight_entry_path,
+    RecentGuideCorridor,
 )
 import time
 from typing import Any, Callable
 
 from docking.docking_lidar import DockingLidar, ScanSnapshot
+from docking.post_spin_recenter import PostSpinRecenter
 from docking.lidar_geometry import (
     effective_range_limits,
     GuideCenterEstimate,
@@ -47,17 +49,32 @@ class MotionController:
         node.declare_parameter('spin_use_lidar_heading', False)
         node.declare_parameter('spin_angular_speed', 0.15)
         node.declare_parameter('spin_min_angular_speed', 0.025)
-        node.declare_parameter('spin_slowdown_angle', math.radians(40.0))
+        # Smooth half-turn profile: ramp up at a bounded acceleration and
+        # brake along v = sqrt(2*a*remaining). Low-speed stick-slip, not the
+        # target, caused the uneven turns, so little time is spent crawling.
+        node.declare_parameter('spin_max_angular_accel', 0.30)
+        node.declare_parameter('spin_max_angular_decel', 0.25)
+        # If the remaining error stops shrinking near the target, raise the
+        # creep floor in small steps instead of timing out below breakaway.
+        node.declare_parameter('spin_stall_timeout_sec', 1.0)
+        node.declare_parameter('spin_stall_speed_step', 0.02)
+        node.declare_parameter('spin_stall_max_speed', 0.12)
+        # The rear panel is measured only while STOPPED after the turn.
+        node.declare_parameter('spin_panel_acquire_timeout_sec', 2.0)
         node.declare_parameter('spin_tolerance', math.radians(1.0))
         node.declare_parameter('spin_stable_cycles', 5)
+        node.declare_parameter('spin_feedback_recovery_timeout_sec', 2.0)
+        node.declare_parameter('spin_feedback_recovery_total_sec', 4.0)
         node.declare_parameter('use_pre_spin_forward', False)
         node.declare_parameter('pre_spin_forward_duration_sec', 1.0)
         node.declare_parameter('pre_spin_forward_speed', 0.03)
         node.declare_parameter('pre_spin_forward_max_distance', 0.05)
+        PostSpinRecenter.declare_parameters(node)
         node.declare_parameter('backup_distance', 0.50)
         node.declare_parameter('backup_speed', 0.05)
         node.declare_parameter('backup_tolerance', 0.02)
         node.declare_parameter('use_lidar_backup', True)
+        node.declare_parameter('use_final_lidar_alignment', False)
         node.declare_parameter('backup_lidar_sector_center', math.nan)
         node.declare_parameter('backup_lidar_sector_center_base', math.pi)
         node.declare_parameter('backup_lidar_sector_width', math.radians(20.0))
@@ -190,6 +207,7 @@ class MotionController:
         self.last_imu_received_at = 0.0
         self.last_imu_stamp_nanoseconds = 0
         self.integrated_imu_yaw = 0.0
+        self.imu_integration_gaps = 0
         self.last_wheel_yaw: float | None = None
         self.last_wheel_yaw_received_at = 0.0
         self.last_wheel_yaw_stamp_nanoseconds = 0
@@ -200,6 +218,8 @@ class MotionController:
         self.backup_lidar_guide_estimator: (
             Callable[[ScanSnapshot], GuideCenterEstimate | None] | None
         ) = None
+        self.front_lidar = None
+        self.backup_extra_travel_allowance = 0.0
 
     def wait_for_odom(self) -> bool:
         timeout = float(self.node.get_parameter('server_wait_timeout_sec').value)
@@ -219,95 +239,62 @@ class MotionController:
         return self.odom_is_fresh()
 
     def spin_180(self) -> bool:
+        recovery_timeout = float(self.node.get_parameter(
+            'spin_feedback_recovery_timeout_sec').value)
+        recovery_total = float(self.node.get_parameter(
+            'spin_feedback_recovery_total_sec').value)
+        if not (math.isfinite(recovery_timeout) and math.isfinite(recovery_total)
+                and 0 < recovery_timeout <= 2.0
+                and recovery_timeout <= recovery_total <= 4.0):
+            self.stop_robot()
+            self.node.get_logger().error('Invalid spin feedback recovery budget')
+            return False
         requested_yaw = float(self.node.get_parameter('spin_yaw').value)
         max_speed = abs(float(
             self.node.get_parameter('spin_angular_speed').value))
-        min_speed = min(max_speed, abs(float(
-            self.node.get_parameter('spin_min_angular_speed').value)))
-        slowdown_angle = abs(float(
-            self.node.get_parameter('spin_slowdown_angle').value))
         tolerance = abs(float(self.node.get_parameter('spin_tolerance').value))
-        stationary_yaw_rate = abs(float(
-            self.node.get_parameter('imu_stationary_yaw_rate').value))
-        stable_cycles = max(int(
-            self.node.get_parameter('spin_stable_cycles').value), 1)
         direction = 1.0 if requested_yaw >= 0.0 else -1.0
         start_yaw = self.current_yaw()
-        target_yaw = self.normalize_angle(start_yaw + requested_yaw)
-        nominal_target = target_yaw
-        panel_targets = []
-        panel_sequence = -1
+        nominal_target = self.normalize_angle(start_yaw + requested_yaw)
+        target_yaw = nominal_target
         panel_locked = False
         use_panel = bool(self.node.get_parameter('spin_use_lidar_heading').value)
-        done = self._make_absolute_spin_done_cb(
-            target_yaw, tolerance, stable_cycles, direction, stationary_yaw_rate)
+        timeout = float(self.node.get_parameter('motion_timeout_sec').value)
+        deadline = time.monotonic() + timeout
+        # One feedback-recovery budget covers every phase of this half-turn.
+        recovery = {'spent': 0.0}
 
         self.node.get_logger().info(
             'Spinning to an absolute odom yaw target: '
             f'start={math.degrees(start_yaw):.2f}deg, '
             f'target={math.degrees(target_yaw):.2f}deg, '
             f'delta={math.degrees(requested_yaw):.2f}deg, '
-            f'max_speed={max_speed:.3f}rad/s')
+            f'max_speed={max_speed:.3f}rad/s, '
+            'accel/decel='
+            f'{float(self.node.get_parameter("spin_max_angular_accel").value):.2f}/'
+            f'{float(self.node.get_parameter("spin_max_angular_decel").value):.2f}'
+            'rad/s^2')
 
-        last_stationary_source = 'imu'
-
-        def spin_done() -> bool:
-            nonlocal target_yaw, panel_sequence, panel_locked, done
-            # Finish the same turn against the physical rear panel. Only a
-            # bounded, once-only update near the nominal half-turn is allowed.
-            # Ordinary spin timing, speed and stationary checks remain below.
-            if (use_panel and not panel_locked
-                    and abs(self._absolute_yaw_error(
-                        nominal_target, self.current_yaw(), direction)) <= math.radians(12)):
-                snapshot = self.lidar.snapshot()
-                if snapshot is not None and snapshot.sequence != panel_sequence:
-                    panel_sequence = snapshot.sequence
-                    candidate = self._spin_panel_target(snapshot, nominal_target)
-                    if candidate is None:
-                        panel_targets.clear()
-                    else:
-                        panel_targets.append(self.normalize_angle(candidate-nominal_target))
-                        panel_targets[:] = panel_targets[-3:]
-                        if (len(panel_targets) == 3
-                                and max(panel_targets)-min(panel_targets) <= math.radians(1)):
-                            adjustment = statistics.median(panel_targets)
-                            target_yaw = self.normalize_angle(nominal_target+adjustment)
-                            panel_locked = True
-                            done = self._make_absolute_spin_done_cb(
-                                target_yaw, tolerance, stable_cycles, direction, stationary_yaw_rate)
-                            self.node.get_logger().info(
-                                'Spin target confirmed by three rear panel scans: '
-                                f'adjustment={math.degrees(adjustment):+.2f}deg, '
-                                f'target={math.degrees(target_yaw):+.2f}deg')
-            return done()
-
-        def spin_command() -> Twist:
-            nonlocal last_stationary_source
-            _, stationary_source = self.current_stationary_yaw_rate()
-            if stationary_source != last_stationary_source:
-                if stationary_source == 'wheel_odom':
-                    self.node.get_logger().warning(
-                        'IMU delivery is temporarily stale during the spin; '
-                        'continuing the absolute odom target with wheel odom '
-                        'and using wheel angular velocity for settling')
-                else:
-                    self.node.get_logger().info(
-                        'Fresh IMU delivery recovered during the spin')
-                last_stationary_source = stationary_source
-            return self.twist(angular_z=self._spin_angular_velocity(
-                target_yaw,
-                direction,
-                tolerance,
-                slowdown_angle,
-                min_speed,
-                max_speed,
-            ))
-
-        ok = self._run_until(
-            done_cb=spin_done,
-            cmd_cb=spin_command,
-            timeout_sec=float(self.node.get_parameter('motion_timeout_sec').value),
-        )
+        ok = self.rotate_to_yaw(
+            nominal_target, direction, max_speed, deadline, recovery)
+        if ok and use_panel:
+            # Measure the rear panel only after the chassis has stopped. A
+            # rotating scan smears the panel across its start/end seam.
+            adjustment = self._acquire_spin_panel_adjustment(
+                nominal_target, deadline)
+            if adjustment is None:
+                self.node.get_logger().warning(
+                    'Rear panel did not confirm the stopped half-turn; '
+                    'keeping the odom target')
+            else:
+                target_yaw = self.normalize_angle(nominal_target + adjustment)
+                panel_locked = True
+                self.node.get_logger().info(
+                    'Spin target confirmed by three rear panel scans: '
+                    f'adjustment={math.degrees(adjustment):+.2f}deg, '
+                    f'target={math.degrees(target_yaw):+.2f}deg')
+                ok = self.rotate_to_yaw(
+                    target_yaw, direction, max_speed, deadline, recovery)
         self.stop_robot()
         final_yaw = self.current_yaw()
         final_error = self._absolute_yaw_error(
@@ -333,8 +320,233 @@ class MotionController:
                 f'stationary_source={final_stationary_source}')
         return ok
 
+    def rotate_to_yaw(
+            self, target_yaw: float, direction: float, max_speed: float,
+            deadline: float, recovery: dict | None = None) -> bool:
+        """Turn in place to an absolute odom yaw with a smooth profile.
+
+        Acceleration is ramped, braking follows sqrt(2*decel*remaining), and
+        a stalled final approach raises the creep floor in bounded steps.
+        Stale feedback stops the robot and resumes the SAME absolute target.
+        """
+        if recovery is None:
+            recovery = {'spent': 0.0}
+        recovery_timeout = float(self.node.get_parameter(
+            'spin_feedback_recovery_timeout_sec').value)
+        recovery_total = float(self.node.get_parameter(
+            'spin_feedback_recovery_total_sec').value)
+        min_speed = min(max_speed, abs(float(
+            self.node.get_parameter('spin_min_angular_speed').value)))
+        accel = abs(float(
+            self.node.get_parameter('spin_max_angular_accel').value))
+        decel = abs(float(
+            self.node.get_parameter('spin_max_angular_decel').value))
+        stall_timeout = float(
+            self.node.get_parameter('spin_stall_timeout_sec').value)
+        stall_step = abs(float(
+            self.node.get_parameter('spin_stall_speed_step').value))
+        stall_max = min(max_speed, abs(float(
+            self.node.get_parameter('spin_stall_max_speed').value)))
+        tolerance = abs(float(self.node.get_parameter('spin_tolerance').value))
+        stationary_yaw_rate = abs(float(
+            self.node.get_parameter('imu_stationary_yaw_rate').value))
+        stable_cycles = max(int(
+            self.node.get_parameter('spin_stable_cycles').value), 1)
+        rate_hz = float(self.node.get_parameter('control_rate_hz').value)
+        period = 1.0 / max(rate_hz, 1.0)
+        if not (all(math.isfinite(v) for v in (
+                    max_speed, accel, decel, stall_timeout, stall_step,
+                    stall_max, recovery_timeout, recovery_total))
+                and 0.0 < max_speed <= 0.5 and 0.0 < accel <= 2.0
+                and 0.0 < decel <= 2.0 and stall_timeout > 0.0):
+            self.stop_robot()
+            self.node.get_logger().error('Invalid spin motion profile')
+            return False
+
+        def new_done():
+            return self._make_absolute_spin_done_cb(
+                target_yaw, tolerance, stable_cycles, direction,
+                stationary_yaw_rate)
+
+        done = new_done()
+        feedback_anchor = None
+        last_stationary_source = 'imu'
+        last_command = 0.0
+        last_command_at: float | None = None
+        stall = self._new_spin_stall_state()
+
+        def rotation_done() -> bool:
+            nonlocal feedback_anchor
+            # Keep an independent, recent reference BEFORE feedback is lost.
+            # Do not refresh it from an odom pose already lagging behind gyro.
+            if self._spin_feedback_is_recent():
+                feedback_anchor = (
+                    self.current_yaw(), self.current_wheel_yaw(),
+                    self.current_integrated_imu_yaw(), self.current_xy(),
+                    getattr(self, 'imu_integration_gaps', 0))
+            return done()
+
+        def rotation_command() -> Twist:
+            nonlocal last_stationary_source, last_command, last_command_at
+            _, stationary_source = self.current_stationary_yaw_rate()
+            if stationary_source != last_stationary_source:
+                if stationary_source == 'wheel_odom':
+                    self.node.get_logger().warning(
+                        'IMU delivery is temporarily stale during the spin; '
+                        'continuing the absolute odom target with wheel odom '
+                        'and using wheel angular velocity for settling')
+                else:
+                    self.node.get_logger().info(
+                        'Fresh IMU delivery recovered during the spin')
+                last_stationary_source = stationary_source
+            now = time.monotonic()
+            error = self._absolute_yaw_error(
+                target_yaw, self.current_yaw(), direction)
+            floor = self._spin_stall_floor(
+                stall, error, now, tolerance, min_speed, stall_step,
+                stall_max, stall_timeout)
+            requested = self._spin_angular_velocity(
+                error, tolerance, floor, max_speed, decel)
+            dt = period if last_command_at is None else min(
+                max(now - last_command_at, 0.0), 0.2)
+            command = self._ramp_spin_command(
+                last_command, requested, accel * dt)
+            last_command, last_command_at = command, now
+            return self.twist(angular_z=command)
+
+        def recover_feedback() -> bool:
+            nonlocal done, last_command, last_command_at, stall
+            started = time.monotonic()
+            recovery_deadline = min(
+                deadline, started + recovery_timeout,
+                started + max(0.0, recovery_total - recovery['spent']))
+            recovered = self._wait_for_spin_motion_feedback(
+                feedback_anchor, recovery_deadline)
+            recovery['spent'] += time.monotonic() - started
+            if recovered:
+                # Settling evidence must be new after the stop. Keep the
+                # ORIGINAL absolute target, including any confirmed panel yaw.
+                done = new_done()
+                last_command, last_command_at = 0.0, None
+                stall = self._new_spin_stall_state()
+                self.node.get_logger().info(
+                    'Spin feedback recovered while stopped; resuming original '
+                    f'target={math.degrees(target_yaw):.2f}deg, '
+                    f'wait_total={recovery["spent"]:.3f}s')
+            return recovered
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            self.stop_robot()
+            return False
+        ok = self._run_until(
+            done_cb=rotation_done,
+            cmd_cb=rotation_command,
+            timeout_sec=remaining,
+            odom_recovery_cb=recover_feedback,
+        )
+        self.stop_robot()
+        return ok
+
+    @staticmethod
+    def _new_spin_stall_state() -> dict:
+        return {'boost': 0.0, 'reference': None, 'since': 0.0, 'sign': 0.0}
+
+    def _spin_stall_floor(
+            self, stall: dict, error: float, now: float, tolerance: float,
+            min_speed: float, step: float, max_floor: float,
+            timeout: float) -> float:
+        """Raise the creep speed only while the remaining error is stuck."""
+        magnitude = abs(error)
+        sign = math.copysign(1.0, error)
+        if magnitude <= tolerance or (stall['sign'] and sign != stall['sign']):
+            # Settled or overshot: never carry a raised floor past the goal.
+            stall.update(self._new_spin_stall_state())
+            stall['sign'] = 0.0 if magnitude <= tolerance else sign
+            return min_speed
+        stall['sign'] = sign
+        if (stall['reference'] is None
+                or stall['reference'] - magnitude >= math.radians(0.1)):
+            stall['reference'], stall['since'] = magnitude, now
+        elif now - stall['since'] >= timeout:
+            boost = min(stall['boost'] + step, max(max_floor - min_speed, 0.0))
+            if boost > stall['boost']:
+                self.node.get_logger().warning(
+                    'Spin progress stalled near the target; raising the creep '
+                    f'speed to {min_speed + boost:.3f}rad/s, '
+                    f'remaining={math.degrees(error):+.2f}deg')
+            stall['boost'] = boost
+            stall['reference'], stall['since'] = magnitude, now
+        return min_speed + stall['boost']
+
+    @staticmethod
+    def _ramp_spin_command(
+            previous: float, requested: float, max_increase: float) -> float:
+        """Limit only speed increases; braking and stopping are immediate."""
+        max_increase = max(max_increase, 0.0)
+        if requested == 0.0:
+            return 0.0
+        if previous * requested < 0.0:
+            previous = 0.0
+        if abs(requested) <= abs(previous):
+            return requested
+        return math.copysign(
+            min(abs(requested), abs(previous) + max_increase), requested)
+
+    def _acquire_spin_panel_adjustment(
+            self, nominal_target: float, deadline: float) -> float | None:
+        """Return a bounded panel correction from three STOPPED rear scans."""
+        timeout = float(self.node.get_parameter(
+            'spin_panel_acquire_timeout_sec').value)
+        if not math.isfinite(timeout) or timeout <= 0.0:
+            return None
+        stationary_limit = abs(float(
+            self.node.get_parameter('imu_stationary_yaw_rate').value))
+        period = 1.0 / max(float(
+            self.node.get_parameter('control_rate_hz').value), 1.0)
+        end = min(deadline, time.monotonic() + timeout)
+        adjustments: list[float] = []
+        sequence = None
+        while (rclpy.ok() and not self.should_stop()
+               and time.monotonic() < end):
+            rclpy.spin_once(self.node, timeout_sec=0.0)
+            self.cmd_vel_pub.publish(Twist())
+            stopped = False
+            if self.odom_is_fresh():
+                rate, _ = self.current_stationary_yaw_rate()
+                stopped = abs(rate) <= stationary_limit
+            if not stopped:
+                adjustments.clear()
+            else:
+                snapshot = self.lidar.snapshot()
+                if snapshot is not None and snapshot.sequence != sequence:
+                    sequence = snapshot.sequence
+                    candidate = self._spin_panel_target(
+                        snapshot, nominal_target)
+                    if candidate is None:
+                        adjustments.clear()
+                    else:
+                        adjustments.append(
+                            self.normalize_angle(candidate - nominal_target))
+                        adjustments[:] = adjustments[-3:]
+                        if (len(adjustments) == 3
+                                and max(adjustments) - min(adjustments)
+                                <= math.radians(1)):
+                            return statistics.median(adjustments)
+            spin_for(self.node, period, self.should_stop)
+        return None
+
     def _spin_panel_target(self, snapshot, nominal_target):
         """Return an acquisition-time-corrected, strongly supported plane yaw."""
+        candidate = self._panel_station_yaw(snapshot)
+        if candidate is None:
+            return None
+        if abs(self.normalize_angle(candidate-nominal_target)) > math.radians(8):
+            return None
+        return candidate
+
+    def _panel_station_yaw(self, snapshot):
+        """Odom yaw that faces straight out of the dock, at SCAN time."""
         if (self.backup_lidar_heading_estimator is None
                 or not self.imu_is_fresh()):
             return None
@@ -347,6 +559,12 @@ class MotionController:
                 or inliers < 12 or points < 12 or inliers > points
                 or inliers/points < .70 or length < .25):
             return None
+        scan_yaw = self._scan_time_yaw(snapshot)
+        if scan_yaw is None:
+            return None
+        return self.normalize_angle(scan_yaw+error)
+
+    def _scan_time_yaw(self, snapshot):
         try:
             transform = self.node.tf_buffer.lookup_transform(
                 str(self.node.get_parameter('fixed_frame').value),
@@ -359,11 +577,14 @@ class MotionController:
         if not math.isfinite(norm) or norm < 1e-6:
             return None
         x, y, z, w = (v/norm for v in (q.x, q.y, q.z, q.w))
-        scan_yaw = math.atan2(2*(w*z+x*y), 1-2*(y*y+z*z))
-        candidate = self.normalize_angle(scan_yaw+error)
-        if abs(self.normalize_angle(candidate-nominal_target)) > math.radians(8):
-            return None
-        return candidate
+        return math.atan2(2*(w*z+x*y), 1-2*(y*y+z*z))
+
+    def set_front_clearance_lidar(self, lidar) -> None:
+        """Front scanner used only to guard the post-spin recentering."""
+        self.front_lidar = lidar
+
+    def recenter_after_spin(self) -> bool:
+        return PostSpinRecenter(self).run()
 
     def advance_before_spin(self) -> bool:
         if not bool(self.node.get_parameter('use_pre_spin_forward').value):
@@ -444,7 +665,9 @@ class MotionController:
         return ok
 
     def backup_with_lidar(self) -> bool:
-        if self.lidar.snapshot() is None:
+        self.completed_backup_corridor = None
+        if (self.lidar.snapshot() is None or not self.odom_is_fresh()
+                or not self.wheel_yaw_is_fresh()):
             # A stopped stage transition can race the first delivered scan
             # after a system-wide pause. Wait for new settled feedback rather
             # than increasing any sensor age limit or moving on stale data.
@@ -476,8 +699,11 @@ class MotionController:
             self.node.get_parameter('backup_lidar_success_min_points').value)
         success_min_angle_span = abs(float(self.node.get_parameter(
             'backup_lidar_success_min_angle_span').value))
+        # Post-spin recentering may drive a bounded distance away from the
+        # dock; only that measured odom distance is added to the reverse limit.
         max_travel = abs(float(
-            self.node.get_parameter('backup_max_travel').value))
+            self.node.get_parameter('backup_max_travel').value)) + max(
+            float(getattr(self, 'backup_extra_travel_allowance', 0.0)), 0.0)
         max_yaw_drift = abs(float(
             self.node.get_parameter('backup_max_yaw_drift').value))
         heading_kp = abs(float(
@@ -614,6 +840,7 @@ class MotionController:
         guide_clearance_diagnostic: str | None = None
         guide_entry_verified = False
         straight_entry_observations = []
+        recent_guide_corridor = RecentGuideCorridor()
         guide_handoff = None
         handoff_path = None
         handoff_progress = 0.0
@@ -646,6 +873,9 @@ class MotionController:
             self.node.get_logger().error('Invalid backup motion feedback recovery budgets')
             return False
         feedback_recovery_used = 0.0
+        feedback_imu_gaps = getattr(self, 'imu_integration_gaps', 0)
+        feedback_stamps = (self.last_odom_stamp_nanoseconds,
+                           self.last_wheel_yaw_stamp_nanoseconds)
 
         transform = getattr(self.lidar, 'transform', None)
         lidar_target_log = ''
@@ -675,35 +905,57 @@ class MotionController:
                 return False
 
             odom_fresh, wheel_fresh = self.odom_is_fresh(), self.wheel_yaw_is_fresh()
-            if (guide_handoff is not None and (not odom_fresh or not wheel_fresh)
-                    and self.imu_is_fresh()):
-                # A verified straight corridor does not become invalid just
-                # because encoder delivery has a brief gap. Stop immediately;
-                # never continue on stale motion or relatch the heading anchor.
+            if (not odom_fresh or not wheel_fresh) and self.imu_is_fresh():
+                # All backup phases can stop and await fresh feedback, not
+                # just the later verified-corridor phase. Waiting at zero
+                # grants no permission to enter without new plane/rail checks.
                 recovery_budget = min(feedback_recovery_timeout,
                                       feedback_recovery_total-feedback_recovery_used,
                                       timeout_sec-elapsed)
                 recovery_started = time.monotonic()
                 current_command = Twist()
                 self.stop_robot()
+                recovery_phase = ('Verified straight backup' if guide_handoff is not None
+                                  else 'LiDAR backup before guide handoff')
                 self.node.get_logger().warning(
-                    'Verified straight backup paused for fresh motion feedback: '
+                    f'{recovery_phase} paused for fresh motion feedback: '
                     f'odom_fresh={odom_fresh}, wheel_fresh={wheel_fresh}, '
+                    f'odom_header_age={(self.node.get_clock().now().nanoseconds-self.last_odom_stamp_nanoseconds)/1e9:.3f}s, '
+                    f'odom_receipt_age={time.monotonic()-self.last_odom_received_at:.3f}s, '
                     f'wheel_header_age={(self.node.get_clock().now().nanoseconds-self.last_wheel_yaw_stamp_nanoseconds)/1e9:.3f}s, '
                     f'recovery_budget={recovery_budget:.3f}s')
                 if not self._wait_for_backup_motion_feedback(
-                        recovery_started+max(0., recovery_budget)):
+                        recovery_started+max(0., recovery_budget),
+                        imu_gap_reference=feedback_imu_gaps):
                     self.stop_robot()
                     self.node.get_logger().error(
-                        'Verified straight backup motion feedback did not recover while stopped; '
+                        f'{recovery_phase} motion feedback did not recover while stopped; '
                         'original heading/travel/time guards retained')
                     return False
                 feedback_recovery_used += time.monotonic()-recovery_started
                 stability.reset()
+                if guide_handoff is None:
+                    # Preserve physical heading/travel anchors. Only expire
+                    # observation confidence; rebuild it from unique new scans.
+                    lidar_heading_stable_count = wheel_guard_stable_count = 0
+                    guide_stable_count = heading_settled_count = 0
+                    straight_entry_observations = []
+                    recent_guide_corridor = RecentGuideCorridor()
+                    stationary_recovery_errors = []
+                    stationary_recovery_wheel = None
+                    # Sensor waiting is not evidence of a bad plane/rail.
+                    # Suspend these acquisition timers, retaining the stage
+                    # deadline and shared feedback wait budget above.
+                    waited = time.monotonic()-recovery_started
+                    if plane_missing_since is not None:
+                        plane_missing_since += waited
+                    if guide_missing_since is not None:
+                        guide_missing_since += waited
+                    last_heading_command_at = time.monotonic()
                 self.node.get_logger().info(
-                    'Verified straight backup motion feedback recovered while stopped: '
+                    f'{recovery_phase} motion feedback recovered while stopped: '
                     f'waited={time.monotonic()-recovery_started:.3f}s, '
-                    f'total_wait={feedback_recovery_used:.3f}s; original corridor anchor retained')
+                    f'total_wait={feedback_recovery_used:.3f}s; original heading/travel anchors retained')
                 continue
             if not odom_fresh:
                 self.stop_robot()
@@ -715,6 +967,11 @@ class MotionController:
                 self.node.get_logger().error(
                     'Wheel-only yaw diagnostics became stale during LiDAR backup')
                 return False
+            current_feedback_stamps = (self.last_odom_stamp_nanoseconds,
+                                       self.last_wheel_yaw_stamp_nanoseconds)
+            if all(new > old for new, old in zip(current_feedback_stamps, feedback_stamps)):
+                feedback_imu_gaps = getattr(self, 'imu_integration_gaps', 0)
+                feedback_stamps = current_feedback_stamps
             current_x, current_y = self.current_xy()
             traveled = math.hypot(current_x - start_x, current_y - start_y)
             if guide_handoff is not None:
@@ -890,6 +1147,15 @@ class MotionController:
                 and abs(self.current_odom_yaw_rate()) <= stationary_yaw_rate)
             if complete:
                 self.stop_robot()
+                # Observation-only handoff to the optional AFTER-backup step.
+                # No change to reverse commands or completion conditions.
+                if guide_handoff is not None and handoff_path is not None:
+                    self.completed_backup_corridor = dict(
+                        path=handoff_path, origin=handoff_origin_xy,
+                        yaw=handoff_station_yaw-guide_handoff[2],
+                        progress=handoff_progress, uncertainty=handoff_lateral_spent,
+                        gyro=self.current_integrated_imu_yaw(), heading=held_heading,
+                        xy=(current_x, current_y))
                 self.node.get_logger().info(
                     'Dock-turn-backup sequence complete: '
                     f'rear_clearance={clearance:.3f}m, '
@@ -1256,6 +1522,57 @@ class MotionController:
                 else:
                     straight_entry_observations = []
 
+            if use_guide_centering and known_guide_width and guide_handoff is None:
+                memory_eligible = (
+                    lidar_heading_control_available
+                    and lidar_heading_status == 'tracking'
+                    and self.imu_is_fresh()
+                    and not heading_correction_active)
+                if not memory_eligible:
+                    recent_guide_corridor.clear('unverified_plane_or_motion')
+                elif guide_center_offset is not None:
+                    if guide_side_clearance >= guide_side_margin:
+                        recent_guide_corridor.observe(
+                            snapshot.sequence, time.monotonic(),
+                            guide_center_offset, guide_separation,
+                            lidar_heading_error, self.current_integrated_imu_yaw(),
+                            current_x, current_y, self.current_yaw())
+                    else:
+                        # An actual unsafe fit invalidates old safe evidence.
+                        recent_guide_corridor.clear('observed_side_clearance_insufficient')
+                elif (clearance <= handoff_clearance
+                      and protective_clearance > guide_center_disable_clearance):
+                    remembered_path = recent_guide_corridor.recover(
+                        time.monotonic(), current_x, current_y, self.current_yaw(),
+                        self.current_integrated_imu_yaw(), lidar_heading_error,
+                        clearance, guide_body_half_width, guide_side_margin,
+                        heading_pause_error,
+                        float(self.node.get_parameter('backup_rear_reference_x').value),
+                        known_guide_width, known_width_uncertainty)
+                    if remembered_path is not None:
+                        # Use the very same runtime guards/absolute anchor as
+                        # a live handoff. Never wait or move on stale feedback.
+                        handoff_path = remembered_path
+                        guide_handoff = (
+                            traveled, self.current_integrated_imu_yaw(),
+                            lidar_heading_error, heading_pause_error, clearance)
+                        handoff_previous_xy = (current_x, current_y)
+                        handoff_origin_xy = (current_x, current_y)
+                        handoff_previous_heading = lidar_heading_error
+                        handoff_station_yaw = self.current_yaw()+lidar_heading_error
+                        handoff_last_clearance = clearance
+                        guide_center_heading = 0.0
+                        lidar_heading_control_available = False
+                        heading_source = 'lidar_disabled'
+                        self.node.get_logger().info(
+                            'Guide visibility handoff: five verified recent observations; '
+                            f'remaining={clearance:.3f}m, '
+                            f'heading={math.degrees(lidar_heading_error):+.3f}deg, '
+                            f'path_side_clearance={remembered_path.clearance(lidar_heading_error, 0., clearance):.4f}m, '
+                            'corridor_check=signed_rectangle; '
+                            'motion-compensated guide history with extra 1mm side reserve; '
+                            'continuous straight entry with rear distance and IMU guards')
+
             stationary_yaw_rate_value, stationary_source = (
                 self.current_stationary_yaw_rate())
             if heading_source == 'lidar_unavailable':
@@ -1380,7 +1697,8 @@ class MotionController:
                         if guide_missing_since is None:
                             guide_missing_since = time.monotonic()
                             self.node.get_logger().warning(
-                                'Backup paused: waiting for two stable guide rails')
+                                'Backup paused: waiting for two stable guide rails; '
+                                f'recent_corridor={recent_guide_corridor.reason}')
                         if time.monotonic() - guide_missing_since >= reacquire_timeout:
                             self.stop_robot()
                             if guide_clearance_diagnostic is not None:
@@ -1770,16 +2088,20 @@ class MotionController:
         self.stop_robot()
         return False
 
-    def _wait_for_backup_motion_feedback(self, deadline: float, *, preserve_gyro=True) -> bool:
+    def _wait_for_backup_motion_feedback(
+            self, deadline: float, *, preserve_gyro=True,
+            imu_gap_reference=None) -> bool:
         """Hold zero until new settled motion and three new LiDAR scans arrive.
 
-        During committed entry, preserve continuous gyro tracking and the
-        original deadline/anchor. Before entry there is no corridor anchor;
-        preserve_gyro=False permits recovery while remaining stopped.
+        After motion starts, preserve continuous gyro tracking and original
+        anchors, including before guide handoff. Only the stopped stage entry
+        can use preserve_gyro=False to acquire its initial reference.
         """
         previous = (self.last_odom_stamp_nanoseconds, self.last_imu_stamp_nanoseconds,
                     self.last_wheel_yaw_stamp_nanoseconds)
         scan_sequence = self.lidar.sequence
+        if imu_gap_reference is None:
+            imu_gap_reference = getattr(self, 'imu_integration_gaps', 0)
         new_scans, settled_samples = 0, 0
         while rclpy.ok() and not self.should_stop() and time.monotonic() < deadline:
             self.cmd_vel_pub.publish(Twist())
@@ -1789,7 +2111,11 @@ class MotionController:
             # The committed corridor depends on continuous gyro tracking.
             # Recover absolute encoder/odom delivery, never bridge a lost gyro
             # interval by pretending its unmeasured rotation was zero.
-            if preserve_gyro and not self.imu_is_fresh():
+            if preserve_gyro and (
+                    not self.imu_is_fresh()
+                    or getattr(self, 'imu_integration_gaps', 0) != imu_gap_reference):
+                self.node.get_logger().error(
+                    'Backup feedback recovery lost continuous IMU rotation')
                 return False
             fresh = (self.odom_is_fresh() and self.imu_is_fresh()
                      and self.wheel_yaw_is_fresh())
@@ -1824,10 +2150,97 @@ class MotionController:
             self.cmd_vel_pub.publish(stop)
             spin_for(self.node, 0.02)
 
+    def _spin_feedback_is_recent(self) -> bool:
+        """A tightly timed reference for stopped recovery, not a new drive gate."""
+        if not (self.odom_is_fresh() and self.wheel_yaw_is_fresh()
+                and self.imu_is_fresh()):
+            return False
+        now_ns = self.node.get_clock().now().nanoseconds
+        return all(0 <= (now_ns - stamp) / 1e9 <= .10 for stamp in (
+            self.last_odom_stamp_nanoseconds,
+            self.last_wheel_yaw_stamp_nanoseconds,
+            self.last_imu_stamp_nanoseconds))
+
+    def _wait_for_spin_motion_feedback(self, anchor, deadline: float) -> bool:
+        """Stop on stale odom; never infer unobserved rotation as zero."""
+        self.cmd_vel_pub.publish(Twist())
+        if anchor is None:
+            self.node.get_logger().error('Spin recovery has no recent gyro/odom reference')
+            return False
+        yaw, wheel, gyro, xy, gaps = anchor
+        previous = (self.last_odom_stamp_nanoseconds,
+                    self.last_wheel_yaw_stamp_nanoseconds,
+                    self.last_imu_stamp_nanoseconds)
+        previous_wheel = self.current_wheel_yaw()
+        settled_samples = 0
+        while rclpy.ok() and not self.should_stop() and time.monotonic() < deadline:
+            self.cmd_vel_pub.publish(Twist())
+            spin_for(self.node, .02, self.should_stop)
+            if self.should_stop():
+                return False
+            if time.monotonic() >= deadline:
+                self.node.get_logger().error('Spin feedback recovery wait budget exhausted')
+                return False
+            if (not self.imu_is_fresh()
+                    or getattr(self, 'imu_integration_gaps', 0) != gaps):
+                self.node.get_logger().error('Spin recovery lost continuous IMU rotation')
+                return False
+            if not self._spin_feedback_is_recent():
+                settled_samples = 0
+                continue
+            if not (self.is_stationary(.005)
+                    and abs(self.current_odom_yaw_rate()) <= math.radians(.5)):
+                settled_samples = 0
+                continue
+            measured_turn = self.current_integrated_imu_yaw() - gyro
+            residuals = (
+                normalize_angle(self.current_yaw() - yaw - measured_turn),
+                normalize_angle(self.current_wheel_yaw() - wheel - measured_turn))
+            x, y = self.current_xy()
+            displacement = math.hypot(x-xy[0], y-xy[1])
+            # Odom is the absolute turn target and contains IMU correction;
+            # wheel_yaw is encoder-only and may retain skid/scale error even
+            # when that pose has recovered correctly. Its accumulated offset
+            # is diagnostic, not a second absolute chassis pose veto.
+            if abs(residuals[0]) > math.radians(3) or displacement > .03:
+                self.node.get_logger().error(
+                    'Spin recovery pose disagrees with continuous gyro or '
+                    'exceeds 3cm displacement; keeping stopped: '
+                    f'odom_gyro_error={math.degrees(residuals[0]):+.2f}deg, '
+                    f'wheel_gyro_error={math.degrees(residuals[1]):+.2f}deg, '
+                    f'displacement={displacement:.3f}m')
+                return False
+            current = (self.last_odom_stamp_nanoseconds,
+                       self.last_wheel_yaw_stamp_nanoseconds,
+                       self.last_imu_stamp_nanoseconds)
+            if all(new > old for new, old in zip(current, previous)):
+                wheel_dt = (current[1]-previous[1])/1e9
+                wheel_rate = normalize_angle(
+                    self.current_wheel_yaw()-previous_wheel)/wheel_dt
+                previous = current
+                previous_wheel = self.current_wheel_yaw()
+                # Still require fresh encoder data and measured wheel rest.
+                # Do not accept a zero odom twist masking ongoing wheel turn.
+                if abs(wheel_rate) > abs(float(self.node.get_parameter(
+                        'imu_stationary_yaw_rate').value)):
+                    settled_samples = 0
+                    continue
+                settled_samples += 1
+            if settled_samples >= 5:
+                self.node.get_logger().info(
+                    'Spin recovery verified stopped pose: '
+                    f'odom_gyro_error={math.degrees(residuals[0]):+.2f}deg, '
+                    f'encoder_only_gyro_offset={math.degrees(residuals[1]):+.2f}deg '
+                    '(diagnostic), five fresh stationary encoder/odom/IMU samples')
+                return True
+        self.node.get_logger().error('Spin feedback recovery wait budget exhausted')
+        return False
+
     def _run_until(
             self, done_cb: Any, cmd_cb: Any, timeout_sec: float,
             health_cb: Callable[[], bool] | None = None,
-            health_error: str = 'Motion sensor health check failed') -> bool:
+            health_error: str = 'Motion sensor health check failed',
+            odom_recovery_cb: Callable[[], bool] | None = None) -> bool:
         rate_hz = float(self.node.get_parameter('control_rate_hz').value)
         sleep_time = 1.0 / max(rate_hz, 1.0)
         start = self.node.get_clock().now()
@@ -1835,13 +2248,19 @@ class MotionController:
         while rclpy.ok() and not self.should_stop():
             rclpy.spin_once(self.node, timeout_sec=0.0)
             if not self.odom_is_fresh():
+                if odom_recovery_cb is not None:
+                    self.cmd_vel_pub.publish(Twist())
                 header_age = (self.node.get_clock().now().nanoseconds
                               - self.last_odom_stamp_nanoseconds) / 1e9
                 receipt_age = time.monotonic() - self.last_odom_received_at
-                self.node.get_logger().error(
+                log = (self.node.get_logger().warning if odom_recovery_cb
+                       else self.node.get_logger().error)
+                log(
                     'Odometry became stale during motion: '
                     f'header_age={header_age:.3f}s, receipt_age={receipt_age:.3f}s, '
                     f'last_rejection={self.last_odom_error or "none"}')
+                if odom_recovery_cb is not None and odom_recovery_cb():
+                    continue
                 return False
             if health_cb is not None and not health_cb():
                 self.node.get_logger().error(health_error)
@@ -1884,21 +2303,21 @@ class MotionController:
 
         return done
 
+    @staticmethod
     def _spin_angular_velocity(
-            self, target_yaw: float, direction: float, tolerance: float,
-            slowdown_angle: float, min_speed: float,
-            max_speed: float) -> float:
-        error = self._absolute_yaw_error(
-            target_yaw, self.current_yaw(), direction)
+            error: float, tolerance: float, min_speed: float,
+            max_speed: float, max_decel: float) -> float:
+        """Constant-deceleration braking curve aimed at mid-tolerance.
+
+        The old linear 40-degree slowdown spent ~10 s below 0.1 rad/s, where
+        the chassis showed stick-slip and lateral walk. This brakes late and
+        continuously, then holds a creep floor that still breaks away.
+        """
         if abs(error) <= tolerance:
             return 0.0
-
-        if slowdown_angle <= tolerance or abs(error) >= slowdown_angle:
-            speed = max_speed
-        else:
-            ratio = (abs(error) - tolerance) / (slowdown_angle - tolerance)
-            speed = min_speed + max(min(ratio, 1.0), 0.0) * (
-                max_speed - min_speed)
+        remaining = max(abs(error) - 0.5 * tolerance, 0.0)
+        speed = math.sqrt(2.0 * max_decel * remaining)
+        speed = min(max(speed, min_speed), max_speed)
         return math.copysign(speed, error)
 
     @staticmethod
@@ -2002,6 +2421,10 @@ class MotionController:
             if dt <= 0.1 and self.last_imu_yaw_rate is not None:
                 self.integrated_imu_yaw += 0.5 * (
                     self.last_imu_yaw_rate + msg.angular_velocity.z) * dt
+            else:
+                # Recovery must know that integration deliberately skipped
+                # this interval even if a fresh IMU message has arrived now.
+                self.imu_integration_gaps = getattr(self, 'imu_integration_gaps', 0) + 1
         self.last_imu_yaw_rate = msg.angular_velocity.z
         self.last_imu_stamp_nanoseconds = stamp_nanoseconds
         self.last_imu_received_at = time.monotonic()

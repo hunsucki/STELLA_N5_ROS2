@@ -40,3 +40,36 @@ def test_write_requires_exact_echo(slave, address, value):
 def test_write_valid_echo():
     response = _build_frame(1, 6, struct.pack('>HH', 1, 100))
     assert client(response).write_register(1, 100)
+
+
+def test_read_retries_after_dropped_reply():
+    good = _build_frame(1, 3, bytes([2, 0, 10]))
+    bus = client(good)
+    bus._ser.read.side_effect = [b'', good]
+    assert bus.read_register(0) == 10
+    assert bus._ser.write.call_count == 2
+    assert bus._ser.reset_input_buffer.call_count == 2
+
+
+def test_read_gives_up_after_retries():
+    bus = client(b'')
+    assert bus.read_registers(0, 6) is None
+    assert bus._ser.write.call_count == ModbusRTU._retries + 1
+
+
+def test_write_retries_after_corrupt_echo():
+    good = _build_frame(1, 6, struct.pack('>HH', 0x12, 0))
+    bus = client(good)
+    bus._ser.read.side_effect = [good[:-1] + bytes([good[-1] ^ 1]), good]
+    assert bus.write_register(0x12, 0)
+
+
+def test_back_to_back_requests_keep_quiet_gap(monkeypatch):
+    clock = {'t': 100.0}
+    sleeps = []
+    monkeypatch.setattr('battery.modbus_rtu.time.monotonic', lambda: clock['t'])
+    monkeypatch.setattr('battery.modbus_rtu.time.sleep', sleeps.append)
+    bus = client(_build_frame(1, 3, bytes([2, 0, 1])))
+    bus.read_register(0)
+    bus.read_register(0x12)
+    assert sleeps == [pytest.approx(ModbusRTU._inter_frame_delay)]

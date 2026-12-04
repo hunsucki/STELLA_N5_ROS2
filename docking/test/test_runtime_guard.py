@@ -139,3 +139,78 @@ def test_already_guarded_console_reexecutes_for_dds_profile_before_ros(tmp_path,
     with pytest.raises(Reexecuted):
         runtime.main()
     assert execute.call_args.args[2]['CYCLONEDDS_URI'] == profile
+
+
+@pytest.mark.parametrize('rmw', [None, ''])
+def test_clean_ssh_login_selects_bringup_rmw_and_local_profile(tmp_path, monkeypatch, rmw):
+    profile = local_profile(tmp_path, monkeypatch)
+    original = {} if rmw is None else {'RMW_IMPLEMENTATION': rmw}
+    env, library = runtime.guarded_environment(original)
+    assert env['RMW_IMPLEMENTATION'] == 'rmw_cyclonedds_cpp'
+    assert env['CYCLONEDDS_URI'] == profile
+    assert original == ({} if rmw is None else {'RMW_IMPLEMENTATION': rmw})
+    assert runtime.guarded_environment(env) == (env, library)
+
+
+def test_missing_cyclone_package_does_not_invent_transport(tmp_path, monkeypatch):
+    local_profile(tmp_path, monkeypatch)
+    def prefix(name):
+        if name == 'rmw_cyclonedds_cpp':
+            raise runtime.PackageNotFoundError(name)
+        return str(tmp_path)
+    monkeypatch.setattr(runtime, 'get_package_prefix', prefix)
+    env, _ = runtime.guarded_environment({})
+    assert 'RMW_IMPLEMENTATION' not in env
+    assert 'CYCLONEDDS_URI' not in env
+
+
+@pytest.mark.parametrize('setting,value', [
+    ('CYCLONEDDS_URI', 'file:///custom.xml'),
+    ('ROS_DOMAIN_ID', '217'),
+    ('ROS_AUTOMATIC_DISCOVERY_RANGE', 'LOCALHOST'),
+    ('ROS_LOCALHOST_ONLY', '1'),
+    ('STELLA_DDS_LOOPBACK', '0')])
+def test_unset_rmw_does_not_override_explicit_transport_or_isolation(
+        tmp_path, monkeypatch, setting, value):
+    local_profile(tmp_path, monkeypatch)
+    env, _ = runtime.guarded_environment({setting:value})
+    assert 'RMW_IMPLEMENTATION' not in env
+    assert env.get('CYCLONEDDS_URI') == (value if setting == 'CYCLONEDDS_URI' else None)
+
+
+def test_clean_console_reexecutes_before_creating_ros_entities(tmp_path, monkeypatch):
+    from docking import dock_turn_backup
+    profile = local_profile(tmp_path, monkeypatch)
+    for name in ('RMW_IMPLEMENTATION','CYCLONEDDS_URI','ROS_DOMAIN_ID',
+                 'ROS_AUTOMATIC_DISCOVERY_RANGE','ROS_LOCALHOST_ONLY',
+                 'STELLA_DDS_LOOPBACK','DOCKING_DDS_UDP_GUARD','LD_PRELOAD'):
+        monkeypatch.delenv(name, raising=False)
+    entry = Mock()
+    monkeypatch.setattr(dock_turn_backup, 'main', entry)
+    class Reexecuted(Exception):
+        pass
+    execute = Mock(side_effect=Reexecuted)
+    monkeypatch.setattr(runtime.os, 'execve', execute)
+    with pytest.raises(Reexecuted):
+        runtime.main()
+    env = execute.call_args.args[2]
+    assert env['RMW_IMPLEMENTATION'] == 'rmw_cyclonedds_cpp'
+    assert env['CYCLONEDDS_URI'] == profile
+    entry.assert_not_called()
+
+
+def test_console_reexecutes_when_only_rmw_was_missing(tmp_path, monkeypatch):
+    profile = local_profile(tmp_path, monkeypatch)
+    monkeypatch.setenv('CYCLONEDDS_URI', profile)
+    monkeypatch.setenv('LD_PRELOAD', str(tmp_path/'lib/libstella_dds_udp_guard.so'))
+    for name in ('RMW_IMPLEMENTATION','ROS_DOMAIN_ID','ROS_AUTOMATIC_DISCOVERY_RANGE',
+                 'ROS_LOCALHOST_ONLY','STELLA_DDS_LOOPBACK','DOCKING_DDS_UDP_GUARD'):
+        monkeypatch.delenv(name, raising=False)
+    class Reexecuted(Exception):
+        pass
+    execute = Mock(side_effect=Reexecuted)
+    monkeypatch.setattr(runtime.os, 'execve', execute)
+    with pytest.raises(Reexecuted):
+        runtime.main()
+    assert execute.call_args.args[2]['RMW_IMPLEMENTATION'] == 'rmw_cyclonedds_cpp'
+    assert execute.call_args.args[2]['CYCLONEDDS_URI'] == profile

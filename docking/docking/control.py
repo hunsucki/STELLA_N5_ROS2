@@ -178,6 +178,80 @@ def straight_entry_path(observations, distance, half_width, side_margin,
     return path if path.clearance(anchor_heading, 0., distance) >= side_margin+.002 else None
 
 
+class RecentGuideCorridor:
+    """Keep five real guide scans for a brief, motion-compensated handoff.
+
+    Only a measured station may use this history. A missing rail supplies no
+    new center. Reproject each old center using odom translation and each
+    normal using independent gyro rotation, then apply the existing complete
+    rectangle sweep with an additional 1 mm of uncertainty on each side.
+    """
+
+    def __init__(self):
+        self.samples = []
+        self.reason = 'insufficient_samples'
+
+    def clear(self, reason):
+        self.samples = []
+        self.reason = reason
+
+    def observe(self, sequence, now, center, width, heading, gyro, x, y, yaw):
+        if not all(math.isfinite(v) for v in (
+                now, center, width, heading, gyro, x, y, yaw)):
+            self.clear('invalid_observation')
+            return
+        if self.samples:
+            last = self.samples[-1]
+            if sequence == last[0]:
+                return
+            if sequence < last[0] or now <= last[1] or now-last[1] > .25:
+                self.clear('discontinuous_observations')
+        self.samples.append((sequence, now, center, width, heading, gyro, x, y, yaw))
+        self.samples = self.samples[-5:]
+
+    def recover(self, now, x, y, yaw, gyro, live_heading, distance,
+                half_width, side_margin, heading_limit, rear_reference_x,
+                known_width, known_width_uncertainty):
+        self.reason = 'insufficient_samples'
+        if len(self.samples) != 5:
+            return None
+        if not all(math.isfinite(v) for v in (
+                now, x, y, yaw, gyro, live_heading, distance)):
+            self.reason = 'invalid_motion'
+            return None
+        if not (0 <= now-self.samples[-1][1] <= .25
+                and 0 <= now-self.samples[0][1] <= .75):
+            self.reason = 'expired_observations'
+            return None
+        rows = []
+        for _, _, center, width, angle, old_gyro, old_x, old_y, old_yaw in self.samples:
+            dx, dy = x-old_x, y-old_y
+            turn = gyro-old_gyro
+            odom_turn = math.atan2(math.sin(yaw-old_yaw), math.cos(yaw-old_yaw))
+            disagreement = math.atan2(math.sin(odom_turn-turn), math.cos(odom_turn-turn))
+            if (math.hypot(dx, dy) > .03 or abs(turn) > math.radians(3)
+                    or abs(disagreement) > math.radians(.5)):
+                self.reason = 'motion_disagreement_or_limit'
+                return None
+            angle_now = math.atan2(math.sin(angle-turn), math.cos(angle-turn))
+            if abs(angle_now-live_heading) > math.radians(.75):
+                self.reason = 'live_panel_disagreement'
+                return None
+            reverse = -dx*math.cos(old_yaw)-dy*math.sin(old_yaw)
+            left = -dx*math.sin(old_yaw)+dy*math.cos(old_yaw)
+            center_now = center-reverse*math.sin(angle)-left*math.cos(angle)
+            rows.append((center_now, width, angle_now))
+        path = straight_entry_path(
+            rows, distance, half_width, side_margin, heading_limit,
+            rear_reference_x, known_width, known_width_uncertainty+.002,
+            live_heading)
+        if path is None:
+            self.reason = 'unstable_or_insufficient_full_body_clearance'
+            return None
+        self.reason = 'verified_recent_corridor'
+        return path
+
+
 def spin_for(node, duration, should_stop=lambda: False):
     """Service callbacks for a full period, even when the executor is busy."""
     deadline = time.monotonic() + max(duration, 0.0)

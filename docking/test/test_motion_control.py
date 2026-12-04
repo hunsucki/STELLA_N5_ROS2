@@ -85,32 +85,76 @@ def test_absolute_odom_spin_uses_requested_direction_at_180_degree_tie():
 
 
 def test_absolute_odom_spin_slows_down_and_corrects_small_overshoot():
-    controller = MotionController.__new__(MotionController)
-    target = 0.0
-    current = math.radians(-15.0)
-    controller.current_yaw = lambda: current
+    tolerance = math.radians(1.0)
+    error = MotionController._absolute_yaw_error(0.0, math.radians(-5.0), 1.0)
+    slowed = MotionController._spin_angular_velocity(
+        error, tolerance, 0.06, 0.30, 0.25)
+    assert 0.06 < slowed < 0.30
+    # Braking follows sqrt(2*a*remaining) toward the middle of the tolerance.
+    assert slowed == pytest.approx(math.sqrt(2*.25*(math.radians(5)-tolerance/2)))
 
-    slowed = controller._spin_angular_velocity(
-        target, 1.0, math.radians(2.0), math.radians(30.0), 0.04, 0.15)
-    assert 0.04 < slowed < 0.15
+    far = MotionController._spin_angular_velocity(
+        math.radians(90), tolerance, 0.06, 0.30, 0.25)
+    assert far == 0.30
+    creep = MotionController._spin_angular_velocity(
+        math.radians(1.05), tolerance, 0.06, 0.30, 0.25)
+    assert 0.06 <= creep < 0.08
+    # A weak braking curve never drops below the breakaway floor.
+    assert MotionController._spin_angular_velocity(
+        math.radians(1.05), tolerance, 0.06, 0.30, 0.01) == 0.06
+    assert MotionController._spin_angular_velocity(
+        math.radians(0.9), tolerance, 0.06, 0.30, 0.25) == 0.0
 
-    current = math.radians(3.0)
-    correction = controller._spin_angular_velocity(
-        target, 1.0, math.radians(2.0), math.radians(30.0), 0.04, 0.15)
+    error = MotionController._absolute_yaw_error(0.0, math.radians(3.0), 1.0)
+    correction = MotionController._spin_angular_velocity(
+        error, tolerance, 0.06, 0.30, 0.25)
     assert correction < 0.0
 
 
 @pytest.mark.parametrize('direction', [-1, 1])
 def test_spin_startup_noise_cannot_reverse_requested_direction(direction):
-    controller = MotionController.__new__(MotionController)
     start = math.radians(-2.76)
     target = MotionController.normalize_angle(start + direction * math.pi)
     for jitter in [.02, -.03, .1, -.2, .4, -1.0, 2.0]:
-        controller.current_yaw = lambda: start + math.radians(jitter)
-        command = controller._spin_angular_velocity(
-            target, direction, math.radians(2), math.radians(30), .03, .15)
+        error = MotionController._absolute_yaw_error(
+            target, start + math.radians(jitter), direction)
+        command = MotionController._spin_angular_velocity(
+            error, math.radians(1), .06, .30, .25)
         assert command * direction > 0
-        assert abs(command) <= .15
+        assert abs(command) <= .30
+
+
+def test_spin_command_ramps_up_but_never_delays_braking():
+    ramp = MotionController._ramp_spin_command
+    assert ramp(0.0, 0.30, 0.015) == pytest.approx(0.015)
+    assert ramp(0.10, 0.30, 0.015) == pytest.approx(0.115)
+    assert ramp(0.30, 0.05, 0.015) == 0.05
+    assert ramp(0.30, 0.0, 0.015) == 0.0
+    # A reversal restarts from zero instead of jumping across it.
+    assert ramp(0.06, -0.06, 0.015) == pytest.approx(-0.015)
+
+
+def test_stalled_final_approach_raises_creep_floor_then_resets():
+    from unittest.mock import Mock
+    controller = MotionController.__new__(MotionController)
+    controller.node = Mock()
+    stall = MotionController._new_spin_stall_state()
+    tol, args = math.radians(1), (0.06, 0.02, 0.12, 1.0)
+    error = math.radians(1.04)
+    floors = [controller._spin_stall_floor(stall, error, t*.05, tol, *args)
+              for t in range(0, 101)]
+    # 5 s without progress: one raise per second, capped at 0.12 rad/s.
+    assert floors[0] == 0.06
+    assert floors[-1] == pytest.approx(0.12)
+    assert sorted(set(round(f, 3) for f in floors)) == [.06, .08, .1, .12]
+    # Entering the tolerance or overshooting forgets the raised floor.
+    assert controller._spin_stall_floor(stall, math.radians(.5), 6., tol, *args) == .06
+    assert stall['boost'] == 0.0
+    # Real progress keeps the floor at its minimum.
+    stall = MotionController._new_spin_stall_state()
+    floors = [controller._spin_stall_floor(
+        stall, math.radians(5-t*.01), t*.05, tol, *args) for t in range(100)]
+    assert set(floors) == {0.06}
 
 
 def test_backup_speed_slows_near_rear_target():

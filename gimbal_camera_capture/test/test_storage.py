@@ -93,6 +93,33 @@ def test_same_mission_start_is_idempotent_even_after_restart(tmp_path):
     assert restarted_allocator.active_run_directory == first_run
 
 
+def test_camera_failures_survive_restart_and_reset_after_abort(tmp_path):
+    """Restore the first side error from disk without nesting skip errors."""
+    allocator = DatedCapturePaths(tmp_path)
+    directory = start_mission(allocator)
+    allocator.record_capture(
+        STARTED_AT, {}, {'right': 'RTSP unavailable', 'request': 'note'},
+        False,
+    )
+    allocator.record_capture(
+        STARTED_AT, {},
+        {'right': 'skipped after prior failure', 'left': ''}, False,
+    )
+    restored = DatedCapturePaths(tmp_path)
+    restored.start_mission_run(STARTED_AT, MISSION_CONTEXT)
+    assert restored.failed_cameras == {
+        'right': 'RTSP unavailable', 'left': 'capture failed',
+    }
+    restored.abort_mission_run(
+        STARTED_AT, directory.name, MISSION_ID, 'test abort',
+    )
+    assert restored.failed_cameras == {}
+    restored.start_mission_run(
+        STARTED_AT, dict(MISSION_CONTEXT, mission_id='next-mission'),
+    )
+    assert restored.failed_cameras == {}
+
+
 def test_other_mission_is_rejected_while_run_is_active(tmp_path):
     """Two missions cannot write into one active storage manager."""
     allocator = DatedCapturePaths(tmp_path)

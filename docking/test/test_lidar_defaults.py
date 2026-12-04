@@ -3,6 +3,7 @@ from pathlib import Path
 
 from docking.dock_turn_backup import DockTurnBackup
 from docking.docking_lidar import DockingLidar
+from docking.charging import ChargingVerifier
 from docking.lidar_alignment import LidarPlaneAligner
 from docking.motion import MotionController
 import pytest
@@ -24,6 +25,7 @@ def test_declared_lidar_defaults_match_new_mount_contract():
     DockingLidar.declare_parameters(node)
     DockTurnBackup._declare_docking_parameters(node)
     DockTurnBackup._declare_safety_parameters(node)
+    ChargingVerifier.declare_parameters(node)
 
     assert node.defaults['docking_lidar_topic'] == '/scan_2'
     assert node.defaults['docking_lidar_frame'] == 'base_scan2'
@@ -36,7 +38,12 @@ def test_declared_lidar_defaults_match_new_mount_contract():
     assert node.defaults['imu_max_age_sec'] == 0.25
     assert node.defaults['imu_stationary_yaw_rate'] == math.radians(0.5)
     assert node.defaults['spin_min_angular_speed'] == 0.025
-    assert node.defaults['spin_slowdown_angle'] == math.radians(40.0)
+    assert node.defaults['spin_max_angular_accel'] == 0.30
+    assert node.defaults['spin_max_angular_decel'] == 0.25
+    assert node.defaults['spin_stall_timeout_sec'] == 1.0
+    assert node.defaults['spin_stall_max_speed'] == 0.12
+    assert node.defaults['spin_panel_acquire_timeout_sec'] == 2.0
+    assert node.defaults['post_spin_recenter_enabled'] is False
     assert node.defaults['spin_tolerance'] == math.radians(1.0)
     assert node.defaults['spin_stable_cycles'] == 5
     assert node.defaults['use_pre_spin_forward'] is False
@@ -119,7 +126,8 @@ def test_declared_lidar_defaults_match_new_mount_contract():
     assert node.defaults['lidar_guide_min_inliers'] == 8
     assert node.defaults['lidar_guide_min_line_length'] == 0.15
     assert node.defaults['lidar_guide_max_x'] == -0.12
-    assert node.defaults['development_test_mode'] is True
+    assert node.defaults['development_test_mode'] is False
+    assert node.defaults['charging_require_confirmation'] is False
     assert node.defaults['total_timeout_sec'] == 180.0
 
 
@@ -132,9 +140,14 @@ def test_runtime_uses_one_tag_approach_and_verified_guide_handoff():
     assert p['tag_centerline_angular_speed'] == .15
     assert p['tag_refinement_lateral_tolerance'] == .012
     assert p['tag_refinement_yaw_tolerance'] == pytest.approx(math.radians(1))
-    assert p['apriltag_front_lateral_offset'] == -.03
+    assert p['apriltag_front_lateral_offset'] == 0.0
+    assert p['spin_angular_speed'] == .30
+    assert p['spin_min_angular_speed'] == .06
+    assert p['post_spin_recenter_enabled'] is True
+    assert p['post_spin_recenter_tolerance'] == .015
     assert p['tag_front_use_lidar_panel_heading'] is True
-    assert p['development_test_mode'] is True
+    assert p['development_test_mode'] is False
+    assert p['charging_require_confirmation'] is False
     assert p['use_lidar_guide_centering'] is True
     assert p['backup_guide_visibility_handoff_clearance'] == .32
     assert p['backup_speed'] == .035

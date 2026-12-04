@@ -61,7 +61,10 @@ dock_turn_backup:
   ros__parameters:
     # Single approach: live AprilTag centerline -> 180-degree turn -> backup.
     # The detector and pose bridge are private; no Nav2 docking action runs.
-    development_test_mode: true
+    # Normal operation: complete docking and hand off the charger ON command.
+    # Use -p development_test_mode:=true for a docking-only trial.
+    development_test_mode: false
+    charging_require_confirmation: false  # true restores stable-current verification
     start_docking_server: false
     # 2026-10-27: restore the physically successful trial96 front profile.
     tag_centerline_speed: 0.08
@@ -74,6 +77,43 @@ dock_turn_backup:
     # Verify physically; this does not relax rear alignment/clearance checks.
     spin_yaw: 3.071779484  # 176 deg in odom; nominal physical half-turn, verify on robot
     spin_use_lidar_heading: true  # bounded final target from 3 acquisition-time rear panel scans
+    # Stale odom: stop, reacquire consistent feedback, resume the SAME target.
+    # Waiting counts inside the original motion timeout; never drive on old data.
+    spin_feedback_recovery_timeout_sec: 2.0
+    spin_feedback_recovery_total_sec: 4.0
+    # 2026-11-21 smooth half-turn. At 0.15rad/s with a 40deg linear slowdown
+    # the chassis spent ~10s below 0.1rad/s, showed gyro stick-slip drops and
+    # walked 2.6..8cm sideways. Manual turns at 0.25..0.42rad/s were smooth.
+    # Ramp up, cruise, brake along sqrt(2*a*remaining), keep a breakaway floor.
+    spin_angular_speed: 0.30
+    spin_min_angular_speed: 0.06
+    spin_max_angular_accel: 0.30
+    spin_max_angular_decel: 0.25
+    # Trial 2026-11-21 #3 sat 1.04deg from the goal for 17s at 0.025rad/s.
+    spin_stall_timeout_sec: 1.0
+    spin_stall_speed_step: 0.02
+    spin_stall_max_speed: 0.12
+    # Rear panel heading is now sampled only after the chassis has STOPPED.
+    spin_panel_acquire_timeout_sec: 2.0
+
+    # Remove the measured sideways walk of the turn BEFORE reversing:
+    # stopped guide fit -> short forward (away from the dock) -> 25deg turn ->
+    # computed forward -> turn back -> straight reverse to the ORIGINAL
+    # distance (15:27/15:38 trials: starting the backup 13..16cm farther out
+    # made rail fits discontinuous). Front/rear corridors and the swept body
+    # are checked first; the reverse stage keeps its own 2cm side guard.
+    # Trigger only above 1.5cm: the entry guard allows 2.5cm, and every extra
+    # maneuver adds its own turn error (15:27 moved for only 1.5cm).
+    post_spin_recenter_enabled: true
+    post_spin_recenter_tolerance: 0.015
+    post_spin_recenter_rear_margin: 0.15
+    post_spin_recenter_max_offset: 0.10
+    post_spin_recenter_turn_angle: 0.436332313  # 25 deg
+    post_spin_recenter_pre_forward: 0.08
+    post_spin_recenter_max_forward: 0.20
+    post_spin_recenter_speed: 0.05
+    post_spin_recenter_angular_speed: 0.20
+    post_spin_recenter_max_attempts: 2
 
     # Historical turn distance; front body/visibility guards remain active.
     apriltag_front_standoff: 0.95
@@ -81,7 +121,11 @@ dock_turn_backup:
     # Trials85..94 repeatedly had less left clearance AFTER the spin. Shift the
     # front goal 3cm left (negative raw tag offset); verify again on the robot.
     # This is not a measured camera TF correction or a relaxed rear side guard.
-    apriltag_front_lateral_offset: -0.03
+    # 2026-11-21: the turn's sideways walk varied -5.6..+5cm between runs, so
+    # a fixed pre-turn bias cannot cancel it; with no walk -0.03 alone left
+    # only 1.5cm side clearance (< 2cm guard). Post-spin recentering now
+    # measures and removes the actual offset, so aim at the true centreline.
+    apriltag_front_lateral_offset: 0.0
     # Tag supplies station center; the front panel supplies its normal.
     # No front side-rail centering or extra approach stage is used.
     tag_front_use_lidar_panel_heading: true
@@ -141,6 +185,8 @@ dock_turn_backup:
     backup_heading_kp: 0.8
     backup_heading_max_angular_speed: 0.015
     backup_heading_max_angular_accel: 0.030
+    # AFTER successful backup only: optional small rear-panel parallelism.
+    use_final_lidar_alignment: true
     # In-place correction uses the proven LiDAR alignment speed, with bounded
     # progress/gyro checks. Reverse steering retains its separate 0.015 limit.
     backup_stationary_heading_max_angular_speed: 0.06
